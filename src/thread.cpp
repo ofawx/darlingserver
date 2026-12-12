@@ -1026,54 +1026,64 @@ static std::queue<std::function<void()>> kernelAsyncRunnerQueue;
 // we have to use a regular lock here because it needs to be lockable from both a microthread and normal thread context.
 // additionally, it's only locked for brief periods.
 //
-// we use libsimple_lock_t so we can pass it to `suspend` to unlock it after suspending.
-// XXX: we could use a std::mutex if we add an overload to `suspend` for it.
+// x86Sim: it is held across nothing that can suspend the microthread or throw. With the inline work queue every
+// microthread runs on the server's one thread, so a microthread that suspended (or threw) holding it left the next one
+// that locked it waiting in the kernel for good: the whole server stopped.
 static libsimple_lock_t kernelAsyncRunnerQueueLock;
 static dtape_semaphore_t* kernelAsyncRunnerQueueSempahore = nullptr;
 static uint64_t kernelAsyncRunnersAvailable = 0;
-static std::vector<std::shared_ptr<DarlingServer::Thread>> permanentKernelAsyncRunners;
+// runners made that have not yet waited for work: they will take the queued jobs too
+static uint64_t kernelAsyncRunnersStarting = 0;
+static std::vector<std::shared_ptr<DarlingServer::Thread>> kernelAsyncRunners;
 
-#define MAX_PERMANENT_KERNEL_RUNNERS 10
+// x86Sim: every runner stays once made, waiting for the next job, up to this many.
+//
+// Darling kept ten and made a temporary runner for each job beyond them, which ended after its job. A runner's end is
+// two jobs of its own (`notifyDead()`: the S2C wake and `_scheduleRelease()`), so while the ten were all busy (waiting
+// on clients) each temporary runner that ended asked for two more: their number doubled. With the inline work queue
+// the server's loop ran that chain without end, and each ended runner kept its 64 KiB stack (its startup callback,
+// `_currentContinuation`, held the last reference to it, as the callback never returns): within seconds the server had
+// 32,000 stacks and Linux's 65,530 mappings (vm.max_map_count), its next mmap failed with ENOMEM, the work that threw
+// ended the processes it served, and this lock was left held (`kernelAsync()` made the runner holding it, which can
+// throw and can suspend: see above), so the server's one thread waited on it for good.
+//
+// Past the bound, jobs wait for a runner; that only stops the server if that many runners all wait on queued jobs.
+#define MAX_KERNEL_RUNNERS 4096
 
-static void kernelAsyncRunnerThreadWorker(bool permanent, std::shared_ptr<DarlingServer::Thread> self) {
-	do {
+static void kernelAsyncRunnerThreadWorker() {
+	bool starting = true;
+	while (true) {
 		// we're going to wait for work; we're available now.
 		libsimple_lock_lock(&kernelAsyncRunnerQueueLock);
+		if (starting) {
+			--kernelAsyncRunnersStarting;
+			starting = false;
+		}
 		++kernelAsyncRunnersAvailable;
 		libsimple_lock_unlock(&kernelAsyncRunnerQueueLock);
 
 		if (!dtape_semaphore_down_simple(kernelAsyncRunnerQueueSempahore)) {
-			// we were interrupted. go again if we're permanent; otherwise, die.
+			// we were interrupted. go again.
 			libsimple_lock_lock(&kernelAsyncRunnerQueueLock);
 			--kernelAsyncRunnersAvailable;
 			libsimple_lock_unlock(&kernelAsyncRunnerQueueLock);
-
-			if (permanent) {
-				continue;
-			} else {
-				break;
-			}
+			continue;
 		}
 
 		libsimple_lock_lock(&kernelAsyncRunnerQueueLock);
 
 		if (kernelAsyncRunnerQueue.empty()) {
-			// we didn't find any work (we were probably awoken spuriously).
-			// go again if we're permanent; otherwise, die.
+			// we didn't find any work (we were probably awoken spuriously). go again.
 			--kernelAsyncRunnersAvailable;
 			libsimple_lock_unlock(&kernelAsyncRunnerQueueLock);
-
-			if (permanent) {
-				continue;
-			} else {
-				break;
-			}
+			continue;
 		}
 
 		// we're going to perform some work; we're no longer available
 		--kernelAsyncRunnersAvailable;
 
-		auto func = kernelAsyncRunnerQueue.front();
+		// popping a std::function moves it, which allocates nothing
+		auto func = std::move(kernelAsyncRunnerQueue.front());
 		kernelAsyncRunnerQueue.pop();
 
 		libsimple_lock_unlock(&kernelAsyncRunnerQueueLock);
@@ -1087,11 +1097,7 @@ static void kernelAsyncRunnerThreadWorker(bool permanent, std::shared_ptr<Darlin
 		} catch (...) {
 			threadLog.error() << "kernel work threw (not a std::exception); dropped" << threadLog.endLog;
 		}
-	} while (permanent);
-
-	self = nullptr;
-	DarlingServer::Thread::currentThread()->terminate();
-	__builtin_unreachable();
+	}
 };
 
 void DarlingServer::Thread::kernelAsync(std::function<void()> fn) {
@@ -1100,23 +1106,54 @@ void DarlingServer::Thread::kernelAsync(std::function<void()> fn) {
 		return true;
 	}();
 
+	bool spawn = false;
+
 	libsimple_lock_lock(&kernelAsyncRunnerQueueLock);
-	kernelAsyncRunnerQueue.push(fn);
-	// an available runner stays counted until it takes a job, so compare against the queued jobs, not 0: with one
-	// runner available and two jobs queued, the second job would otherwise wait for the first to finish, forever if
-	// the first waits on the second
-	if (kernelAsyncRunnerQueue.size() > kernelAsyncRunnersAvailable) {
-		// we need to get some work done, but there are no workers available.
-		// if we have less workers than the max permanent number of workers,
-		// let's spawn a permanent worker. otherwise, just spawn a temporary worker.
-		auto thread = std::make_shared<Thread>(KernelThreadConstructorTag());
-		auto permanent = permanentKernelAsyncRunners.size() < MAX_PERMANENT_KERNEL_RUNNERS;
-		thread->startKernelThread(std::bind(kernelAsyncRunnerThreadWorker, permanent, thread));
-		if (permanent) {
-			permanentKernelAsyncRunners.push_back(std::move(thread));
+	try {
+		kernelAsyncRunnerQueue.push(std::move(fn));
+	} catch (...) {
+		libsimple_lock_unlock(&kernelAsyncRunnerQueueLock);
+		throw;
+	}
+	// a runner stays counted (available or starting) until it takes a job, so compare against the queued jobs, not 0:
+	// with one runner available and two jobs queued, the second job would otherwise wait for the first to finish,
+	// forever if the first waits on the second
+	if (kernelAsyncRunnerQueue.size() > kernelAsyncRunnersAvailable + kernelAsyncRunnersStarting) {
+		if (kernelAsyncRunners.size() < MAX_KERNEL_RUNNERS) {
+			spawn = true;
+			++kernelAsyncRunnersStarting;
+		} else {
+			static bool warned = false;
+			if (!warned) {
+				warned = true;
+				threadLog.warning() << "kernel work waits: all " << MAX_KERNEL_RUNNERS << " kernel runners are busy" << threadLog.endLog;
+			}
 		}
 	}
 	libsimple_lock_unlock(&kernelAsyncRunnerQueueLock);
+
+	if (spawn) {
+		// we need to get some work done, but there are no workers available: make one, outside the lock (making a
+		// kernel thread takes the kernel task's lock, which may suspend this microthread, and allocates)
+		try {
+			auto thread = std::make_shared<Thread>(KernelThreadConstructorTag());
+			libsimple_lock_lock(&kernelAsyncRunnerQueueLock);
+			try {
+				kernelAsyncRunners.push_back(thread);
+			} catch (...) {
+				libsimple_lock_unlock(&kernelAsyncRunnerQueueLock);
+				throw;
+			}
+			libsimple_lock_unlock(&kernelAsyncRunnerQueueLock);
+			thread->startKernelThread(kernelAsyncRunnerThreadWorker);
+		} catch (...) {
+			libsimple_lock_lock(&kernelAsyncRunnerQueueLock);
+			--kernelAsyncRunnersStarting;
+			libsimple_lock_unlock(&kernelAsyncRunnerQueueLock);
+			// the job stays queued for a runner that exists or the next one made
+			threadLog.error() << "could not make a kernel runner; the job waits for another" << threadLog.endLog;
+		}
+	}
 
 	// increment the semaphore to let workers know there's work available.
 	dtape_semaphore_up(kernelAsyncRunnerQueueSempahore);
